@@ -1,8 +1,10 @@
 import fs from "fs";
+import http from "http";
 import https from "https";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
+import tls from "tls";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 
@@ -32,12 +34,19 @@ const updateSkiaChecksums = (checksums, graphite = false) => {
   const field = graphite ? "skia-graphite" : "skia";
 
   if (!packageJson[field]) {
-    packageJson[field] = { version: packageJson[field]?.version || "m142", checksums: {} };
+    packageJson[field] = {
+      version: packageJson[field]?.version || "m142",
+      checksums: {},
+    };
   }
 
   packageJson[field].checksums = checksums;
 
-  fs.writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    packageJsonPath,
+    JSON.stringify(packageJson, null, 2) + "\n",
+    "utf8",
+  );
 };
 
 const GRAPHITE = !!process.env.SK_GRAPHITE;
@@ -54,10 +63,72 @@ if (GRAPHITE) {
 }
 
 const skiaVersion = getSkiaVersion(GRAPHITE);
-const releaseTag = GRAPHITE ? `skia-graphite-${skiaVersion}` : `skia-${skiaVersion}`;
-console.log(
-  `📦 Downloading Skia prebuilt binaries for ${releaseTag}`
-);
+const releaseTag = GRAPHITE
+  ? `skia-graphite-${skiaVersion}`
+  : `skia-${skiaVersion}`;
+console.log(`📦 Downloading Skia prebuilt binaries for ${releaseTag}`);
+
+// Basic HTTPS proxy support (defaulting to 127.0.0.1:7890). Set SKIA_PROXY=none to disable.
+const DEFAULT_PROXY = "http://127.0.0.1:7890";
+const proxyUrl =
+  process.env.SKIA_PROXY === "none"
+    ? null
+    : process.env.SKIA_PROXY ||
+      process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      DEFAULT_PROXY;
+
+const createProxyAgent = (proxy) => {
+  const parsed = new URL(proxy);
+  return new https.Agent({
+    keepAlive: true,
+    createConnection: (options, callback) => {
+      const req = http.request({
+        host: parsed.hostname,
+        port: parsed.port || 8080,
+        method: "CONNECT",
+        path: `${options.host}:${options.port}`,
+        headers: {
+          Host: `${options.host}:${options.port}`,
+        },
+      });
+
+      req.once("connect", (res, socket) => {
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          callback(
+            new Error(`Proxy CONNECT failed with status ${res.statusCode}`),
+          );
+          return;
+        }
+
+        const tlsSocket = tls.connect({
+          socket,
+          servername: options.servername || options.host,
+        });
+        callback(null, tlsSocket);
+      });
+
+      req.once("error", callback);
+      req.end();
+    },
+  });
+};
+
+let downloadAgent;
+if (proxyUrl) {
+  try {
+    downloadAgent = createProxyAgent(proxyUrl);
+    console.log(
+      `🌐 Using proxy ${proxyUrl} for downloads (set SKIA_PROXY=none to disable)`,
+    );
+  } catch (err) {
+    console.warn(
+      `⚠️ Failed to configure proxy ${proxyUrl}, continuing without proxy: ${err.message}`,
+    );
+    downloadAgent = undefined;
+  }
+}
 
 const runCommand = (command, args, options = {}) => {
   return new Promise((resolve, reject) => {
@@ -99,7 +170,9 @@ const runCommandWithOutput = (command, args, options = {}) => {
       if (code === 0) {
         resolve(stdout.trim());
       } else {
-        reject(new Error(`Command ${command} exited with code ${code}: ${stderr}`));
+        reject(
+          new Error(`Command ${command} exited with code ${code}: ${stderr}`),
+        );
       }
     });
   });
@@ -120,7 +193,11 @@ const checkoutSkiaBranch = async (version) => {
 
   try {
     // Get current branch/commit
-    const currentRef = await runCommandWithOutput("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: skiaDir });
+    const currentRef = await runCommandWithOutput(
+      "git",
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      { cwd: skiaDir },
+    );
 
     if (currentRef === branchName) {
       console.log(`   ✓ Already on branch ${branchName}`);
@@ -130,10 +207,16 @@ const checkoutSkiaBranch = async (version) => {
     // Fetch the branch from origin
     console.log(`   Fetching branch ${branchName} from origin...`);
     try {
-      await runCommand("git", ["fetch", "origin", `${branchName}:${branchName}`], { cwd: skiaDir });
+      await runCommand(
+        "git",
+        ["fetch", "origin", `${branchName}:${branchName}`],
+        { cwd: skiaDir },
+      );
     } catch (e) {
       // Branch might already exist locally, try to update it
-      await runCommand("git", ["fetch", "origin", branchName], { cwd: skiaDir });
+      await runCommand("git", ["fetch", "origin", branchName], {
+        cwd: skiaDir,
+      });
     }
 
     // Checkout the branch (use -f to discard local changes in the submodule)
@@ -142,12 +225,14 @@ const checkoutSkiaBranch = async (version) => {
 
     console.log(`   ✓ Successfully checked out ${branchName}`);
   } catch (error) {
-    console.error(`   ⚠️  Failed to checkout branch ${branchName}: ${error.message}`);
+    console.error(
+      `   ⚠️  Failed to checkout branch ${branchName}: ${error.message}`,
+    );
     console.error("   Headers may not match the prebuilt binaries!");
   }
 };
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const downloadToFile = (url, destPath, maxRetries = 5) => {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
@@ -155,8 +240,13 @@ const downloadToFile = (url, destPath, maxRetries = 5) => {
   const attemptDownload = (retryCount = 0) => {
     return new Promise((resolve, reject) => {
       const request = (currentUrl) => {
+        const requestOptions = {
+          headers: { "User-Agent": "node" },
+          agent: downloadAgent,
+        };
+
         https
-          .get(currentUrl, { headers: { "User-Agent": "node" } }, (res) => {
+          .get(currentUrl, requestOptions, (res) => {
             if (
               res.statusCode &&
               [301, 302, 303, 307, 308].includes(res.statusCode)
@@ -166,14 +256,16 @@ const downloadToFile = (url, destPath, maxRetries = 5) => {
                 res.resume();
                 request(location);
               } else {
-                reject(new Error(`Redirect without location for ${currentUrl}`));
+                reject(
+                  new Error(`Redirect without location for ${currentUrl}`),
+                );
               }
               return;
             }
 
             if (res.statusCode !== 200) {
               const error = new Error(
-                `Failed to download: ${res.statusCode} ${res.statusMessage}`
+                `Failed to download: ${res.statusCode} ${res.statusMessage}`,
               );
               error.statusCode = res.statusCode;
               reject(error);
@@ -215,12 +307,19 @@ const downloadToFile = (url, destPath, maxRetries = 5) => {
     try {
       await attemptDownload(retryCount);
     } catch (error) {
-      const isRateLimit = error.statusCode === 403 || error.message.includes('rate limit');
-      const shouldRetry = retryCount < maxRetries && (isRateLimit || error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT');
+      const isRateLimit =
+        error.statusCode === 403 || error.message.includes("rate limit");
+      const shouldRetry =
+        retryCount < maxRetries &&
+        (isRateLimit ||
+          error.code === "ECONNRESET" ||
+          error.code === "ETIMEDOUT");
 
       if (shouldRetry) {
         const delay = Math.pow(2, retryCount) * 1000; // 1s, 2s, 4s, 8s, 16s
-        console.log(`   ⚠️  Download failed (${error.message}), retrying in ${delay/1000}s... (attempt ${retryCount + 1}/${maxRetries})`);
+        console.log(
+          `   ⚠️  Download failed (${error.message}), retrying in ${delay / 1000}s... (attempt ${retryCount + 1}/${maxRetries})`,
+        );
         await sleep(delay);
         return downloadWithRetry(retryCount + 1);
       } else {
@@ -235,12 +334,7 @@ const downloadToFile = (url, destPath, maxRetries = 5) => {
 const extractTarGz = async (archivePath, destDir) => {
   fs.mkdirSync(destDir, { recursive: true });
 
-  const args = [
-    "-xzf",
-    archivePath,
-    "-C",
-    destDir,
-  ];
+  const args = ["-xzf", archivePath, "-C", destDir];
   const candidates =
     process.platform === "win32"
       ? [
@@ -248,7 +342,7 @@ const extractTarGz = async (archivePath, destDir) => {
           path.join(
             process.env.SystemRoot ?? "C:\\Windows",
             "System32",
-            "tar.exe"
+            "tar.exe",
           ),
           "bsdtar.exe",
           "bsdtar",
@@ -271,10 +365,10 @@ const extractTarGz = async (archivePath, destDir) => {
 
   throw new Error(
     `Failed to extract ${path.basename(
-      archivePath
+      archivePath,
     )}. Please install a compatible tar binary. Last error: ${
       lastError?.message ?? "unknown error"
-    }`
+    }`,
   );
 };
 
@@ -293,7 +387,7 @@ const downloadAndExtract = async (url, destDir, tempDir) => {
 
 const artifactsDir = path.resolve(
   __dirname,
-  "../../../packages/skia/artifacts"
+  "../../../packages/skia/artifacts",
 );
 
 const libsDir = path.resolve(__dirname, "../libs");
@@ -434,12 +528,16 @@ const main = async () => {
 
   // Check if binaries are installed and checksums match
   if (areBinariesInstalled() && verifyChecksums()) {
-    console.log("✅ Prebuilt binaries already installed with matching checksums, skipping download");
+    console.log(
+      "✅ Prebuilt binaries already installed with matching checksums, skipping download",
+    );
     return;
   }
 
   if (areBinariesInstalled()) {
-    console.log("⚠️  Binaries installed but checksums don't match, re-downloading...");
+    console.log(
+      "⚠️  Binaries installed but checksums don't match, re-downloading...",
+    );
   }
 
   console.log("🧹 Clearing existing artifacts...");
@@ -447,7 +545,7 @@ const main = async () => {
 
   console.log(`⬇️  Downloading release assets to ${artifactsDir}`);
   const tempDownloadDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), "skia-download-")
+    path.join(os.tmpdir(), "skia-download-"),
   );
 
   for (const artifactName of names) {
@@ -476,17 +574,51 @@ const main = async () => {
   fs.mkdirSync(androidDir, { recursive: true });
 
   // Copy android artifacts
-  const androidArchs = GRAPHITE ? [
-    { artifact: `${prefix}-android-arm`, srcSubdir: "arm", dest: "armeabi-v7a" },
-    { artifact: `${prefix}-android-arm-64`, srcSubdir: "arm64", dest: "arm64-v8a" },
-    { artifact: `${prefix}-android-arm-x86`, srcSubdir: "x86", dest: "x86" },
-    { artifact: `${prefix}-android-arm-x64`, srcSubdir: "x64", dest: "x86_64" },
-  ] : [
-    { artifact: `${prefix}-android-arm`, srcSubdir: "armeabi-v7a", dest: "armeabi-v7a" },
-    { artifact: `${prefix}-android-arm-64`, srcSubdir: "arm64-v8a", dest: "arm64-v8a" },
-    { artifact: `${prefix}-android-arm-x86`, srcSubdir: "x86", dest: "x86" },
-    { artifact: `${prefix}-android-arm-x64`, srcSubdir: "x86_64", dest: "x86_64" },
-  ];
+  const androidArchs = GRAPHITE
+    ? [
+        {
+          artifact: `${prefix}-android-arm`,
+          srcSubdir: "arm",
+          dest: "armeabi-v7a",
+        },
+        {
+          artifact: `${prefix}-android-arm-64`,
+          srcSubdir: "arm64",
+          dest: "arm64-v8a",
+        },
+        {
+          artifact: `${prefix}-android-arm-x86`,
+          srcSubdir: "x86",
+          dest: "x86",
+        },
+        {
+          artifact: `${prefix}-android-arm-x64`,
+          srcSubdir: "x64",
+          dest: "x86_64",
+        },
+      ]
+    : [
+        {
+          artifact: `${prefix}-android-arm`,
+          srcSubdir: "armeabi-v7a",
+          dest: "armeabi-v7a",
+        },
+        {
+          artifact: `${prefix}-android-arm-64`,
+          srcSubdir: "arm64-v8a",
+          dest: "arm64-v8a",
+        },
+        {
+          artifact: `${prefix}-android-arm-x86`,
+          srcSubdir: "x86",
+          dest: "x86",
+        },
+        {
+          artifact: `${prefix}-android-arm-x64`,
+          srcSubdir: "x86_64",
+          dest: "x86_64",
+        },
+      ];
 
   androidArchs.forEach(({ artifact, srcSubdir, dest }) => {
     // The tar file extracts to artifactName/srcSubdir
@@ -505,7 +637,12 @@ const main = async () => {
           const stat = fs.lstatSync(srcFile);
 
           // Skip sockets and other special files
-          if (stat.isSocket() || stat.isFIFO() || stat.isCharacterDevice() || stat.isBlockDevice()) {
+          if (
+            stat.isSocket() ||
+            stat.isFIFO() ||
+            stat.isCharacterDevice() ||
+            stat.isBlockDevice()
+          ) {
             return;
           }
 
@@ -529,7 +666,7 @@ const main = async () => {
   const appleSrcDir = path.join(
     artifactsDir,
     `${prefix}-apple-xcframeworks`,
-    "apple"
+    "apple",
   );
   if (fs.existsSync(appleSrcDir)) {
     fs.mkdirSync(appleDir, { recursive: true });
@@ -597,7 +734,9 @@ const main = async () => {
       console.log(`   Packages dir exists: ${fs.existsSync(packagesDir)}`);
 
       if (fs.existsSync(packagesDir)) {
-        console.log(`   Packages contents: ${fs.readdirSync(packagesDir).join(", ")}`);
+        console.log(
+          `   Packages contents: ${fs.readdirSync(packagesDir).join(", ")}`,
+        );
 
         // Copy dawn/include
         const dawnIncludeSrc = path.join(packagesDir, "dawn", "include");
@@ -625,8 +764,20 @@ const main = async () => {
         }
 
         // Copy graphite headers
-        const graphiteSrc = path.join(packagesDir, "skia", "src", "gpu", "graphite");
-        const graphiteDest = path.join(cppDir, "skia", "src", "gpu", "graphite");
+        const graphiteSrc = path.join(
+          packagesDir,
+          "skia",
+          "src",
+          "gpu",
+          "graphite",
+        );
+        const graphiteDest = path.join(
+          cppDir,
+          "skia",
+          "src",
+          "gpu",
+          "graphite",
+        );
         console.log(`   Graphite source: ${graphiteSrc}`);
         console.log(`   Graphite source exists: ${fs.existsSync(graphiteSrc)}`);
 
